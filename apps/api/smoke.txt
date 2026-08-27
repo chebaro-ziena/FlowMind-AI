@@ -1,0 +1,1 @@
+This is a smoke-test document for Phase 6 async processing. It has meaningful content that should be extracted, cleaned, and chunked by the worker.
