@@ -1,0 +1,10 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    # Docker service-name networking — never localhost/127.0.0.1 between containers.
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false

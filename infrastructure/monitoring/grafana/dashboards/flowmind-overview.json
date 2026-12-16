@@ -1,0 +1,156 @@
+{
+  "title": "FlowMind Overview",
+  "uid": "flowmind-overview",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP request rate (by route)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(rate(flowmind_http_requests_total[5m])) by (route, method)",
+          "legendFormat": "{{method}} {{route}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "HTTP error rate (4xx/5xx)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(rate(flowmind_http_errors_total[5m])) by (route, status)",
+          "legendFormat": "{{route}} {{status}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "HTTP request latency (p50/p95/p99)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(flowmind_http_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(flowmind_http_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(flowmind_http_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "AI service request rate & errors",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "sum(rate(flowmind_ai_requests_total[5m])) by (route)",
+          "legendFormat": "requests {{route}}"
+        },
+        {
+          "expr": "sum(rate(flowmind_ai_errors_total[5m])) by (route)",
+          "legendFormat": "errors {{route}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Workflow execution rate (started/completed/failed)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "sum(rate(flowmind_workflows_started_total[5m]))", "legendFormat": "started" },
+        { "expr": "sum(rate(flowmind_workflows_completed_total[5m]))", "legendFormat": "completed" },
+        { "expr": "sum(rate(flowmind_workflows_failed_total[5m]))", "legendFormat": "failed" },
+        { "expr": "sum(rate(flowmind_workflows_waiting_total[5m]))", "legendFormat": "waiting_approval" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Workflow execution duration (p50/p95) & retries",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(flowmind_workflow_execution_duration_seconds_bucket[5m])) by (le, status))",
+          "legendFormat": "p50 {{status}}"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(flowmind_workflow_execution_duration_seconds_bucket[5m])) by (le, status))",
+          "legendFormat": "p95 {{status}}"
+        },
+        {
+          "expr": "sum(rate(flowmind_workflow_retries_total[5m]))",
+          "legendFormat": "retries/s"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Approval activity (created/approved/rejected/expired/cancelled)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "targets": [
+        { "expr": "sum(rate(flowmind_approvals_created_total[5m]))", "legendFormat": "created" },
+        { "expr": "sum(rate(flowmind_approvals_approved_total[5m]))", "legendFormat": "approved" },
+        { "expr": "sum(rate(flowmind_approvals_rejected_total[5m]))", "legendFormat": "rejected" },
+        { "expr": "sum(rate(flowmind_approvals_expired_total[5m]))", "legendFormat": "expired" },
+        { "expr": "sum(rate(flowmind_approvals_cancelled_total[5m]))", "legendFormat": "cancelled" }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Notification activity (by type)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "targets": [
+        {
+          "expr": "sum(rate(flowmind_notifications_created_total[5m])) by (type)",
+          "legendFormat": "{{type}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "WebSocket connections",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "targets": [
+        { "expr": "flowmind_websocket_connections_active", "legendFormat": "active" },
+        { "expr": "sum(rate(flowmind_websocket_connections_opened_total[5m]))", "legendFormat": "opened/s" },
+        { "expr": "sum(rate(flowmind_websocket_connections_closed_total[5m]))", "legendFormat": "closed/s" },
+        { "expr": "sum(rate(flowmind_websocket_auth_failures_total[5m]))", "legendFormat": "auth_failures/s" }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Redis errors (pub/sub publish + connection failures)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "targets": [
+        {
+          "expr": "sum(rate(flowmind_redis_pubsub_publish_failures_total[5m]))",
+          "legendFormat": "pubsub_publish_failures/s"
+        },
+        {
+          "expr": "sum(rate(flowmind_redis_connection_failures_total[5m]))",
+          "legendFormat": "connection_failures/s"
+        }
+      ]
+    }
+  ]
+}

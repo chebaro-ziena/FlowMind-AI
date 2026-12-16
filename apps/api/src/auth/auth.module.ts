@@ -25,6 +25,10 @@ import { JwtStrategy } from './strategies/jwt.strategy';
   ],
   controllers: [AuthController],
   providers: [AuthService, JwtStrategy],
-  exports: [AuthService],
+  // JwtModule is exported so other modules that import AuthModule (e.g.
+  // RealtimeGatewayModule, for verifying the WebSocket handshake token the
+  // same way JwtAuthGuard does) can inject JwtService without duplicating
+  // its registerAsync() configuration.
+  exports: [AuthService, JwtModule],
 })
 export class AuthModule {}

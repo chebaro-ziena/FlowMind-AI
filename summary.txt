@@ -1,0 +1,1616 @@
+Summary
+Phase 10: Workflow Automation Engine implemented, reusing existing tool/LLM/queue infrastructure per CLAUDE.md rules.
+
+Migration: 20260907090000_workflow_execution_engine — replaced the unused Workflow/WorkflowNode/WorkflowRun/WorkflowExecution models (verified via grep: referenced nowhere in app code) with Workflow (status/description/createdBy), versioned WorkflowDefinition, WorkflowExecution (pinned to a definition version), WorkflowStepRun (per-step history/idempotency). Applied via prisma migrate deploy against the running Postgres container.
+
+New permission keys: workflow:read, workflow:create, workflow:update, workflow:delete, workflow:activate, workflow:execute — added to permissions.ts and ROLE_PERMISSIONS (ADMIN: all; MANAGER: all but delete; EMPLOYEE: read+execute; VIEWER: read). Reseeded via prisma/seed.ts.
+
+New env vars (apps/api/.env.example): WORKFLOW_MAX_STEP_ATTEMPTS, WORKFLOW_STEP_TIMEOUT_MS, WORKFLOW_MAX_STEPS, WORKFLOW_MAX_EXECUTION_TIME_MS.
+
+Key files created (apps/api/src/workflows/): workflow.types.ts, template-resolver.ts (safe {{steps.x.output.path}} resolution, no eval), condition-evaluator.ts (safe structured comparator), workflow-definition-validator.ts (shape/reference/cycle validation via DFS), workflows.service.ts/workflows.controller.ts/workflows.module.ts (CRUD, activate/pause, tenant-scoped), workflow-queue.{constants,service,module}.ts (BullMQ producer, mirrors processing-queue.service.ts), workflow-executor.service.ts (worker-side engine: idempotent per-step, bounded retries, wall-clock + step-count termination guarantees), workflow-execution-worker.service.ts (BullMQ consumer), workflows-processing.module.ts (worker-only). Also modified: app.module.ts, worker.module.ts, worker.ts (wired in), agent/agent.module.ts (exported ToolExecutor/ToolRegistry for reuse), common/permissions.ts.
+
+Frontend: apps/web/src/app/workflows-test/page.tsx (JSON-textarea workflow CRUD/activate/execute/history, mirroring chat-test), plus workflow API client functions added to apps/web/src/lib/api.ts.
+
+Docs: docs/workflows.md — data model, step types, validation, safe condition evaluation, execution/retry/idempotency model, API table, deferred items.
+
+Tests:
+
+New unit: workflow-definition-validator.spec.ts, condition-evaluator.spec.ts, workflow-executor.service.spec.ts (28 tests, all passing).
+New e2e: test/workflows.e2e-spec.ts — CRUD/RBAC, cycle rejection, forward-reference rejection, tenant isolation (404 not 403), activate/pause, manual execution to completion with step-history polling, non-ACTIVE execution rejection, retry-then-FAILED behavior (12 tests, all passing).
+Full suite: unit 169/169 passed, e2e 59/59 passed across all 6 suites including chat.e2e-spec.ts regression. tsc --noEmit clean on both apps/api and apps/web. eslint clean.
+Deferred/skipped: webhook and cron-based triggers — explicitly out of scope per phase instructions; only manual execute + status polling implemented (documented as an additive follow-up in docs/workflows.md). No visual builder, human-approval UI, WebSockets, or code/shell/SQL/URL-executing tools, per instructions.
+
+Note: found and cleared several stale hung jest processes left over from a prior session (blocking prisma generate via a locked DLL) — unrelated to this work, resolved by terminating them.
+
+Phase 10 is complete. The workflow engine files are all in place (migration, apps/api/src/workflows/, e2e/unit tests, docs/workflows.md, apps/web/src/app/workflows-test/).
+
+Summary:
+
+Migration: 20260907090000_workflow_execution_engine — reused the previously-unused Workflow/WorkflowNode/WorkflowRun/WorkflowExecution scaffold, replaced with Workflow, versioned WorkflowDefinition, WorkflowExecution (pinned to a definition version), WorkflowStepRun.
+Permissions: workflow:read/create/update/delete/activate/execute, mapped per role and reseeded.
+Env vars: WORKFLOW_MAX_STEP_ATTEMPTS, WORKFLOW_STEP_TIMEOUT_MS, WORKFLOW_MAX_STEPS, WORKFLOW_MAX_EXECUTION_TIME_MS.
+Engine: TOOL/AI/CONDITION step types reusing the existing ToolExecutor/ToolRegistry and LlmService; safe template resolution and structured condition evaluator (no eval); cycle/reference validation via DFS; execution via the existing BullMQ/Redis worker infra (idempotent per-step, bounded retries, wall-clock + step-count caps).
+Frontend: apps/web/src/app/workflows-test/ (JSON-based CRUD/activate/execute/history, mirroring chat-test).
+Docs: docs/workflows.md.
+Tests: unit 169/169, e2e 59/59 (including the chat.e2e-spec.ts Phase 9 regression), tsc/eslint clean.
+Deferred: webhook/cron triggers — out of scope, documented as a follow-up; only manual execute + status polling implemented, per the "do not implement" list.Phase 11 — HITL Approvals: Final Report
+Migration: apps/api/prisma/migrations/20260907100000_add_approval_requests/migration.sql — applied cleanly via prisma migrate deploy. Adds StepRunStatus.WAITING, new ApprovalRequestStatus enum (PENDING/APPROVED/REJECTED/EXPIRED/CANCELLED, distinct from the legacy ApprovalStatus), and ApprovalRequest table. Reused existing WorkflowRunStatus.WAITING_APPROVAL rather than duplicating it.
+
+Legacy Approval model: left untouched (grep-verified unused); decision documented in docs/approvals.md.
+
+States/transitions: ApprovalRequest PENDING → APPROVED/REJECTED (via resolve) or → EXPIRED (check-on-access) or → CANCELLED (execution cancellation primitive). All transitions guarded by atomic updateMany({where:{status:'PENDING'}}).
+
+Pause/resume: Executor (workflow-executor.service.ts) creates a WAITING StepRun + PENDING ApprovalRequest transactionally, sets execution WAITING_APPROVAL, and returns (not fail/retry). Idempotent under BullMQ redelivery via the StepRun unique constraint. Resume re-enqueues the same execute job on the existing queue; the engine re-walks from entry, skipping already-COMPLETED steps via existing idempotency — deliberately avoided a separate "resume job" code path (documented trade-off).
+
+Assignment/authz: exactly one of assignedToUserId/assignedRole in the definition, validated against real membership/roles at execution time. Resolution requires both the approval:approve/approval:reject permission AND matching the assignment (not "any permission holder").
+
+Tenant isolation: every lookup filters (id, organizationId); cross-org 404s.
+
+APIs: GET/POST /organizations/:organizationId/approvals[/:approvalId[/approve|reject]], RBAC-gated, detail response scoped to safe fields + step's own input preview only.
+
+Permissions added: ApprovalRead, ApprovalApprove, ApprovalReject in permissions.ts; ADMIN/MANAGER get all three, EMPLOYEE read+approve/reject, VIEWER read-only. Seed script auto-picks these up (no seed changes needed).
+
+Frontend: apps/web/src/app/approvals-test/page.tsx (status-tab list + detail/approve/reject), apps/web/src/lib/api.ts client functions, workflows-test/page.tsx gained an APPROVAL-step sample loader (WAITING_APPROVAL already visible via existing polling).
+
+Expiration: check-on-access only, no proactive sweeper (documented limitation). Cancellation: cancelPendingForExecution implemented/tested but not wired to an endpoint since Phase 10 has none.
+
+Race handling: atomic conditional updateMany, loser gets 409, verified by both unit and real-concurrency e2e tests.
+
+Audit: approval.created/approved/rejected/cancelled rows written directly (no prior AuditLog writer existed).
+
+Tests: unit 186/186 pass (added validator, executor pause/resume, ApprovalsService race/expiry/auth specs); e2e 68/68 pass across all 7 suites (chat, workflows, documents, auth, vector-search, document-processing, approvals — 9 new approval tests including duplicate-delivery idempotency, role-based approve+resume-to-completion, 403 unauthorized, reject branch + required-comment 400, concurrent race, expiration, tenant isolation, cancellation, Phase 10 regression). Typecheck and lint clean on both apps.
+
+Docs: docs/approvals.md covers architecture, states, assignment, authz, isolation, races, expiration/cancellation limitations, audit, and the stub-model decision.
+
+Phase 11 (Human-in-the-Loop Approvals) is complete. Files confirmed on disk.
+
+Summary:
+
+Migration: 20260907100000_add_approval_requests — new ApprovalRequest table, ApprovalRequestStatus enum (PENDING/APPROVED/REJECTED/EXPIRED/CANCELLED), StepRunStatus.WAITING, reusing the existing WorkflowRunStatus.WAITING_APPROVAL rather than duplicating it. An old unused Approval stub model was left untouched (documented decision).
+Pause/resume: executor creates a WAITING step + PENDING approval transactionally when it hits an APPROVAL step, then returns (not fail); idempotent under BullMQ redelivery. Resolving an approval re-enqueues the existing execution job, which re-walks the graph skipping already-completed steps.
+Assignment/authz: definitions specify an assigned user or role, validated against live org membership at execution time; resolving requires both the right permission and matching the assignment.
+Race safety: atomic conditional updateMany on PENDING — the loser gets 409. Verified with concurrent e2e tests.
+Tenant isolation: every lookup joins on organizationId; cross-org access 404s.
+APIs: GET/POST /organizations/:organizationId/approvals[/:approvalId[/approve|reject]], RBAC-gated via new ApprovalRead/Approve/Reject permissions (kept separate from workflow-management permissions).
+Frontend: apps/web/src/app/approvals-test/ (list + approve/reject with comment), plus a sample APPROVAL step in workflows-test.
+Expiration: check-on-access only (documented limitation, no proactive sweeper). Cancellation: helper implemented/tested but not wired to an endpoint (Phase 10 has none to hook into).
+Audit: approval.created/approved/rejected/cancelled rows written directly (no pre-existing audit system found).
+Tests: unit 186/186, e2e 68/68 across all 7 suites (including chat/workflows regressions), typecheck and lint clean.
+Docs: docs/approvals.md.
+Nothing committed/pushed. Per Phase 11 instructions, stopping here — not starting Phase 12.
+
+# FlowMind AI — Phase 12: Notifications & Real-Time Updates
+
+Read `CLAUDE.md` first and follow all project rules.
+
+Phases 1–11 are complete.
+
+Now implement **PHASE 12 ONLY: Notifications & Real-Time Updates**.
+
+The system currently supports:
+
+```text
+Authentication
+Multi-tenancy
+RBAC
+Documents
+RAG
+AI Chat
+AI Agents
+Tool Calling
+Workflow Automation
+Workflow Execution
+Background Jobs
+Retries
+Conditional Branching
+Human-in-the-Loop Approvals
+Approval Assignment
+Approval Resolution
+```
+
+Phase 12 introduces:
+
+```text
+Notifications
+WebSockets
+Real-time workflow updates
+Real-time approval updates
+Unread/read notification state
+```
+
+Target architecture:
+
+```text
+Backend Event
+      ↓
+Event / Notification Service
+      ↓
+Redis Pub/Sub
+      ↓
+WebSocket Gateway
+      ↓
+Connected Client
+      ↓
+UI updates
+```
+
+For example:
+
+```text
+Workflow
+   ↓
+Waiting for approval
+   ↓
+Notification event
+   ↓
+Redis Pub/Sub
+   ↓
+WebSocket
+   ↓
+Approver's browser
+   ↓
+"Approval required"
+```
+
+# SCOPE LOCK
+
+Implement only:
+
+* Notification data model
+* Notification service
+* Notification types
+* Notification creation
+* Notification listing
+* Read/unread state
+* Mark-as-read
+* Mark-all-as-read
+* WebSocket gateway
+* Authenticated WebSocket connections
+* Tenant-aware WebSocket rooms/channels
+* Real-time approval events
+* Real-time workflow execution events
+* Real-time notification events
+* Redis Pub/Sub integration
+* Minimal notification UI
+* Minimal real-time workflow/approval UI updates
+* Tests
+
+Do NOT implement:
+
+* Email notifications
+* SMS
+* Push notifications
+* Slack/Discord integrations
+* Notification preferences
+* Full messaging/chat system
+* Presence system
+* Typing indicators
+* Video/audio
+* Advanced collaboration
+* Billing
+* OAuth integrations
+* New workflow functionality
+* New approval functionality
+* Advanced analytics
+
+Do not start Phase 13.
+
+---
+
+# 1. INSPECT FIRST
+
+Before changing anything:
+
+1. Inspect Phase 11 approval architecture.
+2. Inspect workflow execution events/state changes.
+3. Inspect Redis configuration.
+4. Inspect background workers.
+5. Inspect authentication.
+6. Inspect JWT validation.
+7. Inspect RBAC.
+8. Inspect organization/tenant isolation.
+9. Inspect frontend authentication state.
+10. Inspect existing API architecture.
+11. Inspect existing event infrastructure if any.
+12. Inspect existing tests.
+
+Reuse existing infrastructure.
+
+Do not create:
+
+* A second Redis connection system
+* A second authentication system
+* A second RBAC system
+* A second tenant system
+* A second workflow event system
+
+Give a concise assessment before implementation.
+
+---
+
+# 2. TOKEN EFFICIENCY
+
+Work efficiently.
+
+* Keep responses concise.
+* Do not paste entire files.
+* Do not inspect `node_modules`.
+* Do not inspect `.git`.
+* Do not inspect build output.
+* Do not repeatedly inspect unchanged files.
+* Do not install unnecessary packages.
+* Do not upgrade unrelated dependencies.
+* Reuse existing abstractions.
+* Avoid speculative refactoring.
+* Run focused tests first.
+* Run complete validation after implementation stabilizes.
+* Do not implement future phases.
+
+---
+
+# 3. NOTIFICATION MODEL
+
+Create a minimal notification model.
+
+Conceptually:
+
+```text
+Notification
+------------
+id
+organizationId
+userId
+type
+title
+message
+data
+readAt
+createdAt
+```
+
+Use the project's existing naming conventions.
+
+The notification must belong to:
+
+```text
+organization
+user
+```
+
+Do not create organization-wide notifications unless explicitly required.
+
+---
+
+# 4. NOTIFICATION TYPES
+
+Use a controlled notification type enum.
+
+Initial examples:
+
+```text
+APPROVAL_REQUIRED
+APPROVAL_APPROVED
+APPROVAL_REJECTED
+
+WORKFLOW_STARTED
+WORKFLOW_COMPLETED
+WORKFLOW_FAILED
+WORKFLOW_WAITING
+```
+
+Only implement types that are actually used.
+
+Do not create dozens of unused notification types.
+
+---
+
+# 5. NOTIFICATION DATA
+
+The `data` field may contain structured references such as:
+
+```json
+{
+  "approvalId": "...",
+  "workflowId": "...",
+  "executionId": "..."
+}
+```
+
+Do not put secrets into notification data.
+
+Do not store:
+
+* API keys
+* Passwords
+* Access tokens
+* Internal prompts
+* Chain-of-thought
+* Stack traces
+
+Keep notification payloads small.
+
+---
+
+# 6. NOTIFICATION SERVICE
+
+Create a dedicated notification service responsible for:
+
+```text
+create
+list
+markRead
+markAllRead
+```
+
+Do not put notification creation logic directly inside controllers.
+
+Other services should call the notification service/event layer.
+
+---
+
+# 7. NOTIFICATION CREATION
+
+Examples:
+
+When approval is created:
+
+```text
+ApprovalRequest created
+        ↓
+Notification
+        ↓
+APPROVAL_REQUIRED
+```
+
+When approval is approved:
+
+```text
+Approval resolved
+        ↓
+Notification
+        ↓
+APPROVAL_APPROVED
+```
+
+When workflow completes:
+
+```text
+Workflow completed
+        ↓
+Notification
+        ↓
+WORKFLOW_COMPLETED
+```
+
+Only create notifications for meaningful events.
+
+Avoid notification spam.
+
+---
+
+# 8. NOTIFICATION API
+
+Provide:
+
+```text
+GET /organizations/:organizationId/notifications
+```
+
+Support pagination.
+
+Return:
+
+```text
+id
+type
+title
+message
+data
+readAt
+createdAt
+```
+
+Every query must be tenant-scoped and user-scoped.
+
+---
+
+# 9. MARK AS READ
+
+Provide:
+
+```text
+POST /organizations/:organizationId/notifications/:notificationId/read
+```
+
+Verify:
+
+```text
+notification.organizationId
+==
+organizationId
+
+notification.userId
+==
+authenticatedUser.id
+```
+
+Do not allow one user to mark another user's notification as read.
+
+---
+
+# 10. MARK ALL AS READ
+
+Provide:
+
+```text
+POST /organizations/:organizationId/notifications/read-all
+```
+
+Only affect the authenticated user's notifications.
+
+Do not update another user's notifications.
+
+---
+
+# 11. UNREAD COUNT
+
+Provide a lightweight unread-count endpoint if useful:
+
+```text
+GET /organizations/:organizationId/notifications/unread-count
+```
+
+Return:
+
+```json
+{
+  "count": 5
+}
+```
+
+Keep the query efficient.
+
+Add an index if justified by the actual query.
+
+---
+
+# 12. PAGINATION
+
+Notification listing must not return unlimited records.
+
+Use the existing project's pagination convention.
+
+If no convention exists, use a simple:
+
+```text
+page
+limit
+```
+
+or cursor-based approach.
+
+Do not introduce a new pagination abstraction unnecessarily.
+
+---
+
+# 13. WEBSOCKET ARCHITECTURE
+
+Add a WebSocket gateway to the NestJS API.
+
+Conceptually:
+
+```text
+Browser
+   ↓
+WebSocket
+   ↓
+NestJS Gateway
+   ↓
+Authentication
+   ↓
+Tenant validation
+```
+
+Use the project's existing WebSocket technology if one already exists.
+
+If none exists, use the standard NestJS WebSocket approach.
+
+Do not add unnecessary libraries.
+
+---
+
+# 14. WEBSOCKET AUTHENTICATION
+
+WebSocket connections must be authenticated.
+
+Do NOT create anonymous WebSocket connections for private application events.
+
+Validate the authenticated user before allowing access to private events.
+
+Reuse the existing authentication/JWT infrastructure.
+
+Do not duplicate JWT verification logic unnecessarily.
+
+---
+
+# 15. WEBSOCKET TENANT ISOLATION
+
+Mandatory.
+
+A WebSocket client must only receive events belonging to:
+
+```text
+authenticated user
++
+authorized organization
+```
+
+Do not trust organization IDs supplied by the browser.
+
+Bad:
+
+```text
+client:
+{
+  "organizationId": "other-org"
+}
+```
+
+Better:
+
+```text
+JWT
+ ↓
+authenticated user
+ ↓
+server determines organization access
+ ↓
+server subscribes user to authorized channel(s)
+```
+
+---
+
+# 16. CHANNEL DESIGN
+
+Use a controlled channel strategy.
+
+Conceptually:
+
+```text
+organization:{organizationId}
+user:{userId}
+```
+
+Do not allow clients to subscribe to arbitrary channels.
+
+Server-side authorization must determine which channels the client can access.
+
+Prefer user-specific notification channels for private notifications.
+
+Use organization channels only for events that every authorized member should legitimately receive.
+
+---
+
+# 17. REDIS PUB/SUB
+
+Use Redis Pub/Sub as the event transport between backend processes.
+
+Conceptually:
+
+```text
+Workflow Worker
+      ↓
+Redis Pub/Sub
+      ↓
+NestJS WebSocket Gateway
+      ↓
+Browser
+```
+
+Do not make the WebSocket server depend on an in-memory event bus for cross-process events.
+
+The system must continue working if:
+
+```text
+API process A
+API process B
+Worker
+```
+
+are running separately.
+
+---
+
+# 18. REDIS CHANNELS
+
+Use controlled server-side channels.
+
+For example:
+
+```text
+flowmind:notifications
+flowmind:workflow-events
+flowmind:approval-events
+```
+
+Do not allow clients to publish directly to Redis.
+
+Only trusted backend services may publish events.
+
+---
+
+# 19. EVENT FORMAT
+
+Use a structured internal event format.
+
+Conceptually:
+
+```json
+{
+  "type": "WORKFLOW_COMPLETED",
+  "organizationId": "...",
+  "userId": "...",
+  "data": {
+    "workflowId": "...",
+    "executionId": "..."
+  },
+  "timestamp": "..."
+}
+```
+
+Validate event structure before publishing/processing where appropriate.
+
+Do not include sensitive data unnecessarily.
+
+---
+
+# 20. REAL-TIME NOTIFICATIONS
+
+When a notification is created:
+
+```text
+Notification Service
+       ↓
+Persist notification
+       ↓
+Publish event
+       ↓
+Redis
+       ↓
+WebSocket Gateway
+       ↓
+User browser
+```
+
+The database remains the source of truth.
+
+WebSocket delivery is an optimization, not the persistence mechanism.
+
+---
+
+# 21. DELIVERY FAILURE
+
+If the browser is disconnected:
+
+```text
+Notification created
+ ↓
+WebSocket delivery fails
+```
+
+the notification must still exist in the database.
+
+When the user reconnects, the frontend should retrieve notifications through the normal API.
+
+Do not lose notifications because of WebSocket disconnection.
+
+---
+
+# 22. DUPLICATE EVENTS
+
+Design events so duplicate delivery does not cause incorrect application state.
+
+The client should safely handle receiving the same event more than once.
+
+Do not assume exactly-once WebSocket delivery.
+
+---
+
+# 23. APPROVAL EVENTS
+
+Publish real-time events for:
+
+```text
+APPROVAL_REQUIRED
+APPROVAL_APPROVED
+APPROVAL_REJECTED
+APPROVAL_EXPIRED
+APPROVAL_CANCELLED
+```
+
+Only implement events actually generated by the existing approval system.
+
+---
+
+# 24. WORKFLOW EVENTS
+
+Publish real-time events for:
+
+```text
+WORKFLOW_STARTED
+WORKFLOW_WAITING
+WORKFLOW_COMPLETED
+WORKFLOW_FAILED
+WORKFLOW_CANCELLED
+```
+
+Optionally include step-level events:
+
+```text
+STEP_STARTED
+STEP_COMPLETED
+STEP_FAILED
+```
+
+Only implement step events if the existing execution model makes this clean.
+
+Do not flood clients with unnecessary events.
+
+---
+
+# 25. FRONTEND WEBSOCKET CLIENT
+
+Create a reusable WebSocket client/service.
+
+Responsibilities:
+
+```text
+connect
+disconnect
+reconnect
+authenticate
+subscribe
+handle events
+```
+
+Do not create WebSocket logic separately inside every component.
+
+---
+
+# 26. RECONNECTION
+
+Implement basic reconnection.
+
+If connection is lost:
+
+```text
+Disconnected
+ ↓
+Retry
+ ↓
+Connected
+```
+
+Use bounded/backoff retries.
+
+Do not reconnect infinitely at a high frequency.
+
+---
+
+# 27. CONNECTION STATE
+
+The frontend may expose:
+
+```text
+CONNECTED
+CONNECTING
+DISCONNECTED
+```
+
+Do not make the entire UI dependent on the WebSocket connection.
+
+The REST API remains the fallback/source of truth.
+
+---
+
+# 28. NOTIFICATION UI
+
+Add a minimal notification interface.
+
+For example:
+
+```text
+🔔 Notifications
+----------------
+Approval required
+Workflow completed
+Workflow failed
+```
+
+Show:
+
+```text
+Unread indicator
+Unread count
+Notification list
+```
+
+Do not redesign the application's navigation.
+
+Reuse existing UI components.
+
+---
+
+# 29. MARK AS READ UI
+
+Clicking a notification should:
+
+```text
+Notification
+ ↓
+Mark read
+ ↓
+Update UI
+```
+
+Optimistic UI is acceptable if failures are handled safely.
+
+---
+
+# 30. REAL-TIME NOTIFICATION UI
+
+When the WebSocket receives:
+
+```text
+APPROVAL_REQUIRED
+```
+
+the notification list should update without page refresh.
+
+For example:
+
+```text
+WebSocket event
+ ↓
+Notification state
+ ↓
+UI update
+```
+
+Do not reload the entire application.
+
+---
+
+# 31. REAL-TIME APPROVAL UI
+
+If a user is viewing approvals and another relevant event occurs:
+
+```text
+Approval approved/rejected
+```
+
+update the UI without requiring a manual refresh.
+
+Do not implement collaborative editing.
+
+---
+
+# 32. REAL-TIME WORKFLOW UI
+
+When viewing an execution:
+
+```text
+RUNNING
+ ↓
+STEP COMPLETED
+ ↓
+WAITING
+ ↓
+APPROVAL
+ ↓
+RUNNING
+ ↓
+COMPLETED
+```
+
+the UI should update when relevant events arrive.
+
+Do not stream internal logs.
+
+Only show safe execution state.
+
+---
+
+# 33. NO POLLING WHEN WEBSOCKET IS AVAILABLE
+
+For pages that use real-time execution updates:
+
+Prefer:
+
+```text
+WebSocket
+```
+
+instead of aggressive polling.
+
+However, REST API fetching remains necessary for:
+
+* Initial page load
+* Reconnection recovery
+* Historical data
+
+---
+
+# 34. RECONNECTION RECOVERY
+
+After reconnecting:
+
+```text
+WebSocket reconnect
+ ↓
+Fetch current server state
+ ↓
+Synchronize UI
+```
+
+Do not assume the client received every event while disconnected.
+
+The database/API remains authoritative.
+
+---
+
+# 35. EVENT ORDERING
+
+Do not assume network events always arrive in perfect order.
+
+Where necessary, include:
+
+```text
+timestamp
+```
+
+and/or:
+
+```text
+eventId
+```
+
+Use the existing execution state from the API when ordering is ambiguous.
+
+Do not build an elaborate distributed ordering system.
+
+---
+
+# 36. SECURITY
+
+Never send private events to unauthorized users.
+
+Before sending an event:
+
+```text
+event.organizationId
+ ↓
+authorized recipient?
+ ↓
+YES → send
+NO  → discard
+```
+
+Do not rely solely on frontend filtering.
+
+---
+
+# 37. WEBSOCKET DISCONNECT CLEANUP
+
+Clean up:
+
+* subscriptions
+* listeners
+* Redis connections where applicable
+* user socket references
+
+Avoid memory leaks.
+
+Do not maintain an ever-growing in-memory socket registry.
+
+---
+
+# 38. REDIS CONNECTION MANAGEMENT
+
+If Redis requires separate publisher/subscriber connections, configure them correctly.
+
+Do not reuse a connection incorrectly if the Redis client requires dedicated Pub/Sub connections.
+
+Reuse the project's existing Redis configuration.
+
+---
+
+# 39. NOTIFICATION INDEXES
+
+Add only useful indexes.
+
+Likely queries:
+
+```text
+organizationId + userId
+organizationId + userId + readAt
+organizationId + userId + createdAt
+```
+
+Choose indexes based on the actual queries.
+
+Do not blindly add every combination.
+
+---
+
+# 40. TESTING — NOTIFICATIONS
+
+Test:
+
+```text
+Create notification
+List notifications
+Mark read
+Mark all read
+Unread count
+Pagination
+```
+
+Verify tenant and user isolation.
+
+---
+
+# 41. TESTING — NOTIFICATION ISOLATION
+
+Create:
+
+```text
+Organization A
+ ├── User A
+ └── User B
+
+Organization B
+ └── User C
+```
+
+Verify:
+
+```text
+User A cannot see User B private notifications
+User A cannot see User C notifications
+User C cannot see Organization A notifications
+```
+
+---
+
+# 42. TESTING — WEBSOCKET AUTH
+
+Test:
+
+```text
+Authenticated client
+ ↓
+WebSocket
+ ↓
+CONNECTED
+```
+
+and:
+
+```text
+Unauthenticated client
+ ↓
+WebSocket
+ ↓
+REJECTED
+```
+
+---
+
+# 43. TESTING — WEBSOCKET TENANT ISOLATION
+
+Test:
+
+```text
+Organization A event
+ ↓
+User A
+ ↓
+RECEIVED
+```
+
+and:
+
+```text
+Organization A event
+ ↓
+Unauthorized Organization B user
+ ↓
+NOT RECEIVED
+```
+
+---
+
+# 44. TESTING — REDIS PUB/SUB
+
+Test:
+
+```text
+Backend event
+ ↓
+Redis
+ ↓
+WebSocket gateway
+ ↓
+Client
+```
+
+Verify the event reaches the correct recipient.
+
+Do not require an actual browser for every unit test.
+
+Mock components where appropriate.
+
+---
+
+# 45. TESTING — DISCONNECTION
+
+Test:
+
+```text
+Notification created
+ ↓
+Client disconnected
+ ↓
+Notification remains persisted
+```
+
+Then:
+
+```text
+Client reconnects
+ ↓
+Fetch notifications
+ ↓
+Notification available
+```
+
+---
+
+# 46. TESTING — DUPLICATE EVENTS
+
+Send the same event twice.
+
+Verify the frontend does not corrupt notification state or create inappropriate duplicates.
+
+---
+
+# 47. TESTING — RECONNECTION
+
+Simulate:
+
+```text
+CONNECTED
+ ↓
+DISCONNECTED
+ ↓
+RECONNECT
+ ↓
+SYNC
+```
+
+Verify the UI returns to the correct server state.
+
+---
+
+# 48. TESTING — APPROVAL EVENTS
+
+Verify:
+
+```text
+Approval created
+ ↓
+APPROVAL_REQUIRED event
+ ↓
+Correct user receives notification
+```
+
+Then:
+
+```text
+Approve
+ ↓
+APPROVAL_APPROVED event
+```
+
+and:
+
+```text
+Reject
+ ↓
+APPROVAL_REJECTED event
+```
+
+---
+
+# 49. TESTING — WORKFLOW EVENTS
+
+Verify:
+
+```text
+Workflow started
+Workflow waiting
+Workflow completed
+Workflow failed
+Workflow cancelled
+```
+
+produce the appropriate events.
+
+---
+
+# 50. TESTING — REGRESSION
+
+Verify existing functionality still works:
+
+```text
+Authentication
+RBAC
+Tenant isolation
+Chat
+RAG
+Agents
+Tools
+Workflows
+Approvals
+```
+
+Do not break Phase 10 or Phase 11 behavior.
+
+---
+
+# 51. API DOCUMENTATION
+
+If Swagger/OpenAPI exists, document:
+
+```text
+GET /organizations/:organizationId/notifications
+POST /organizations/:organizationId/notifications/:notificationId/read
+POST /organizations/:organizationId/notifications/read-all
+GET /organizations/:organizationId/notifications/unread-count
+```
+
+Document only endpoints actually implemented.
+
+WebSocket events should be documented in:
+
+```text
+docs/realtime.md
+```
+
+---
+
+# 52. DOCUMENTATION
+
+Create/update:
+
+```text
+docs/notifications.md
+docs/realtime.md
+```
+
+Document:
+
+### Notifications
+
+* Notification model
+* Notification types
+* API
+* Read/unread behavior
+* Tenant isolation
+
+### Real-time
+
+* WebSocket architecture
+* Authentication
+* Redis Pub/Sub
+* Event format
+* Channels
+* Reconnection
+* Recovery
+* Security
+
+Keep documentation concise.
+
+---
+
+# 53. ENVIRONMENT CONFIGURATION
+
+Only add environment variables that are actually needed.
+
+If the existing configuration already provides Redis, reuse it.
+
+Do not create duplicate Redis URLs.
+
+Potential configuration:
+
+```text
+WEBSOCKET_ENABLED
+```
+
+Only add this if the application actually uses it.
+
+Do not add unnecessary configuration.
+
+---
+
+# 54. PERFORMANCE
+
+Avoid:
+
+* Broadcasting every event to every user.
+* Sending large payloads.
+* Sending document contents.
+* Sending full workflow definitions.
+* Sending entire execution histories.
+* Excessive Redis messages.
+
+Prefer small event payloads:
+
+```text
+event type
+resource ID
+status
+timestamp
+```
+
+The client can fetch detailed data through REST when necessary.
+
+---
+
+# 55. SECURITY REVIEW
+
+Before finishing, explicitly verify:
+
+* WebSocket authentication exists.
+* WebSocket authorization exists.
+* Tenant isolation exists.
+* Users receive only their authorized notifications.
+* Clients cannot subscribe to arbitrary channels.
+* Clients cannot publish trusted backend events.
+* Redis channels are server-controlled.
+* Secrets are never included in events.
+* Stack traces are never sent.
+* Internal prompts are never sent.
+* Chain-of-thought is never sent.
+* Notification data is appropriately scoped.
+* Disconnected clients do not lose persisted notifications.
+* Duplicate events are safe.
+* Reconnection does not bypass authorization.
+* Organization IDs are never trusted from the client as authority.
+
+---
+
+# 56. VALIDATION
+
+Run focused tests first:
+
+```text
+notification service
+notification API
+notification authorization
+notification tenant isolation
+unread count
+WebSocket authentication
+WebSocket authorization
+WebSocket tenant isolation
+Redis Pub/Sub
+notification events
+approval events
+workflow events
+reconnection
+duplicate events
+regression tests
+```
+
+Then run:
+
+```text
+lint
+typecheck
+all relevant tests
+Prisma validation
+build
+```
+
+Manually verify:
+
+```text
+User logs in
+ ↓
+WebSocket connects
+ ↓
+Workflow reaches approval
+ ↓
+Approval notification appears without refresh
+ ↓
+User opens notification
+ ↓
+Approval page updates
+```
+
+Also verify:
+
+```text
+Workflow executes
+ ↓
+RUNNING
+ ↓
+COMPLETED
+ ↓
+UI updates in real time
+```
+
+And:
+
+```text
+Disconnect browser
+ ↓
+Workflow completes
+ ↓
+Reconnect
+ ↓
+Notification still exists
+ ↓
+UI synchronizes
+```
+
+Fix all errors introduced by Phase 12.
+
+Do not repeatedly run unchanged checks that already passed.
+
+---
+
+# 57. FINAL RESPONSE
+
+When Phase 12 is complete, report only:
+
+1. What was implemented
+2. Notification architecture
+3. Notification types
+4. Notification APIs
+5. WebSocket architecture
+6. Redis Pub/Sub integration
+7. Authentication/authorization
+8. Tenant isolation
+9. Real-time approval events
+10. Real-time workflow events
+11. Reconnection/recovery behavior
+12. Frontend changes
+13. Files created/modified
+14. Database migrations
+15. Tests performed
+16. Validation performed
+17. Security checks
+18. Remaining warnings/issues
+
+Do not paste:
+
+* Entire files
+* Full schemas
+* Full test output
+* Large logs
+* Internal reasoning
+* Hidden model reasoning
+
+Do not start Phase 13.
+
+Then **STOP and wait for my next instruction.**
+Agent:Implement Phase 12 notifications and realtime
+IN
+Implement "Phase 12: Notifications & Real-Time Updates" for the FlowMind AI monorepo at c:\Users\user\FlowMind-AI. Do the implementation work yourself directly — do not spawn a nested sub-agent to do it for you. Follow CLAUDE.md rules strictly (inspect before modifying, preserve working code, reuse existing infra, no unnecessary abstractions, TypeScript strict, no hardcoded secrets, tenant isolation on every query, RBAC via existing permissions.ts pattern). This builds on the just-completed Phase 11 approvals and Phase 10 workflow engine — reuse them exactly. Do not create a second Redis connection system, auth system, RBAC system, tenant system, or workflow event system.
+
+SCOPE LOCK — implement ONLY: notification data model; notification service (create/list/markRead/markAllRead); notification types (only ones actually emitted: APPROVAL_REQUIRED, APPROVAL_APPROVED, APPROVAL_REJECTED, APPROVAL_EXPIRED, APPROVAL_CANCELLED, WORKFLOW_STARTED, WORKFLOW_WAITING, WORKFLOW_COMPLETED, WORKFLOW_FAILED, WORKFLOW_CANCELLED); notification creation hooked into existing approval/workflow lifecycle events; notification listing with pagination; read/unread state, mark-as-read, mark-all-as-read, unread-count; WebSocket gateway with authenticated connections; tenant-aware channels/rooms (per-user + per-org, server-determined, never client-supplied); real-time approval events; real-time workflow execution events (optionally step-level if clean); real-time notification events; Redis Pub/Sub as the cross-process transport between workers/API and the gateway; minimal notification UI (bell/list, unread count, mark read); minimal real-time UI updates on the existing workflow/approval pages (WebSocket with REST fallback, no aggressive polling once connected); tests.
+
+Do NOT implement: email/SMS/push/Slack/Discord notifications, notification preferences, a full chat/messaging system, presence, typing indicators, video/audio, advanced collaboration, billing, OAuth, new workflow/approval functionality, advanced analytics.
+
+INSPECT FIRST: apps/api/src/approvals/ (all files — approval creation/resolution flow from Phase 11), apps/api/src/workflows/ (workflow-executor.service.ts, workflow-execution-worker.service.ts, workflows.service.ts, workflow-queue.*.ts — where execution state transitions happen: started/waiting/completed/failed/cancelled), apps/api/src/processing/redis-connection.ts (existing Redis config/connection pattern — reuse it, note BullMQ/ioredis typically needs dedicated non-blocking connections for pub/sub, don't break existing connections), apps/api/src/common/permissions.ts, apps/api/src/auth/ (JWT validation — reuse for WebSocket handshake auth, do not reimplement), apps/api/prisma/schema.prisma, apps/api/src/app.module.ts, apps/web/src/lib/api.ts and the existing chat-test/workflows-test/approvals-test pages for frontend conventions, package.json in apps/api and apps/web for already-installed WS-capable libraries (NestJS ships @nestjs/websockets + socket.io support — check what's already a dependency before adding anything new), existing test conventions in apps/api/test/*.e2e-spec.ts.
+
+IMPLEMENTATION:
+
+1. DATA MODEL: `Notification` (id, organizationId, userId, type enum, title, message, data Json?, readAt?, createdAt), belongs to one user within one org. Hand-write the migration SQL (folder `apps/api/prisma/migrations/<timestamp>_add_notifications/migration.sql`) and apply via `prisma migrate deploy` — NEVER `prisma migrate dev` (documented history of destructive drift in this repo). Add indexes matching actual queries: (organizationId, userId), (organizationId, userId, readAt), (organizationId, userId, createdAt).
+
+2. NOTIFICATION SERVICE: `NotificationsService` with create/list(paginated)/markRead/markAllRead/unreadCount, all tenant+user scoped. Do not put creation logic in controllers.
+
+3. EVENT WIRING: Hook notification creation into existing approval lifecycle (Phase 11's approval creation/approve/reject/expire/cancel paths) and workflow lifecycle (Phase 10's execution start/waiting/completed/failed/cancelled transitions) — call into the notification service (or an internal event emitter that the notification service and the realtime layer both subscribe to) at those exact points rather than scattering ad hoc notification-creation calls. Keep payloads small (ids + status + timestamp, never full definitions/execution history/secrets/prompts).
+
+4. WEBSOCKET GATEWAY: NestJS gateway (use @nestjs/websockets/socket.io if already a dependency, or the plain `ws` library if that's what's already available — check package.json first rather than assuming; only add a new package if genuinely nothing suitable exists, and prefer NestJS's built-in socket.io integration since it's the standard/idiomatic choice and commonly already present in Nest starters). On connection: extract and verify the JWT the same way the existing HTTP JwtAuthGuard does (reuse the JWT verification service/utility, do not hand-roll new JWT logic), reject unauthenticated connections. After auth, server determines the user's organization(s)/membership from the DB (never trust a client-supplied organizationId) and joins the socket to server-computed rooms like `user:{userId}` and `org:{organizationId}` for each org they belong to. Clean up room membership/listeners on disconnect.
+
+5. REDIS PUB/SUB TRANSPORT: A small internal event-publishing service usable from any process (API request handlers, and critically the standalone worker process in worker.ts which is a separate process from the API/gateway) that publishes structured events `{type, organizationId, userId, data, timestamp}` to Redis channels (e.g. `flowmind:notifications`, `flowmind:workflow-events`, `flowmind:approval-events`) using the existing Redis connection config (separate pub/sub connections as ioredis requires — don't reuse a connection already in subscribe mode for other commands). The WebSocket gateway process subscribes to these channels and forwards matching events only to sockets in the correct `user:{userId}`/`org:{organizationId}` room — this is what makes the design work across the separate API and worker processes. Never let clients publish to Redis directly.
+
+6. APIS: `GET /organizations/:organizationId/notifications` (paginated, tenant+user scoped), `POST /organizations/:organizationId/notifications/:notificationId/read` (404 if not found or not owned by the authenticated user — do not allow marking another user's notification), `POST /organizations/:organizationId/notifications/read-all` (only affects the authenticated user's own notifications), `GET /organizations/:organizationId/notifications/unread-count`.
+
+7. FRONTEND: a reusable WebSocket client module (connect/disconnect/reconnect-with-backoff/authenticate/subscribe/dispatch) used by one shared hook/provider, not duplicated per page. A minimal notification bell/list component (unread count badge, list, click-to-mark-read) added without redesigning navigation — check what layout/nav currently exists in apps/web/src/app and hook in minimally. Update the existing workflows-test and approvals-test pages to react to relevant WebSocket events (e.g. refetch/patch state on WORKFLOW_* / APPROVAL_* events) instead of (or in addition to, if simplest) their current polling — REST remains the fallback for initial load and reconnErrorion recovery (on reconnect, refetch current state, don't assume missed events were delivered).
+
+8. SECURITY: verify per the checklist in the spec — WS auth required, tenant isolation enforced server-side (room membership computed server-side, not client-asserted), no arbitrary channel subscription, no client-to-Redis publish path, no secrets/prompts/stack traces in event payloads or notification data.
+
+9. DOCS: `docs/notifications.md` (model, types, API, read/unread, tenant isolation) and `docs/realtime.md` (WebSocket architecture, auth, Redis Pub/Sub, event format, channels, reconnection/recovery, security).
+
+10. ENV: only add what's actually used (e.g. `WEBSOCKET_ENABLED` only if genuinely conditional; reuse existing Redis URL config, do not duplicate it).
+
+11. TESTS: unit tests for NotificationsService (create/list/markRead/markAllRead/unreadCount, tenant+user isolation), the Redis pub/sub event publisher, and gateway auth/room-assignment logic (mock socket.io as needed, don't require a real browser). New e2e test file(s) covering: notification CRUD/read-state via REST with tenant+user isolation (org A user A cannot see org A user B's or org B's notifications), WebSocket auth (authenticated connects, unauthenticated rejected), WebSocket tenant isolation (an event for org A is not delivered to an org B socket), approval events firing on create/approve/reject, workflow events firing on start/waiting/completed/failed/cancelled, and regression checks — re-run chat.e2e-spec.ts, workflows.e2e-spec.ts, approvals.e2e-spec.ts to confirm nothing broke.
+
+12. VALIDATION: run focused new tests first, then full suite: `pnpm typecheck`, `pnpm lint` if configured, `pnpm test` (all unit), full e2e suite. Docker containers (Postgres/Redis) should already be running — check with `docker ps`, start with `docker compose up -d` if needed. Fix anything Phase 12 changes broke.
+
+PROCESS NOTE: if you launch a long-running background command (test run, migration, etc.), actively check its output/log file yourself in your next action rather than idly waiting — do not stall.
+
+When finished, report back concisely (not full file dumps): what was implemented, notification architecture/types/APIs, WebSocket architecture, Redis Pub/Sub integration, auth/tenant isolation approach, real-time approval/workflow events, reconnection/recovery behavior, frontend changes, files created/modified, migration name, test results (new + full-suite regression pass counts), and any explicitly deferred items with reasons.
+Phase 12 (Notifications & Real-Time Updates) implementation is running in the background, building on the Phase 10/11 workflow and approval infrastructure. I'll report full results once it completes.
+
+
+Nothing has been committed or pushed. Per Phase 10 instructions, stopping here — not starting Phase 11.
+
+
+Phase 13: Observability & Monitoring — Final Report
+Docker Compose stack validation: blocked by sandbox network, not by code. After ~30 min across three attempts, docker compose up --build for prometheus/grafana/node:20-alpine repeatedly failed on Docker Hub pulls (TLS handshake timeout, unexpected EOF) — postgres/redis (already-cached images) run fine. As a substitute, I ran the NestJS API directly against the already-running local Postgres/Redis and verified the real behavior end-to-end (see below). Prometheus/Grafana provisioning could not be checked live; config correctness was verified by inspection instead.
+
+Verified live (local process, not container):
+
+GET /health → 200 {"status":"ok"}, GET /ready → 200 {"status":"ready","checks":{"database":"ok","redis":"ok"}}
+GET /metrics → 171 flowmind_* series in Prometheus text format, real counts after real traffic (flowmind_http_requests_total{method="GET",route="/health",status="200"} 1, etc.)
+Triggered a failed login (wrongpass123) and an unauthorized request — logs and /metrics output grepped for the password, email, and authorization: zero matches. All route labels are patterns (/health, /ready), never raw ids.
+Implemented:
+
+Logging: AppLogger (structured JSON, replaces Nest's default logger) + redact.ts (strips auth/cookie/password/*token keys, blanks /auth/login+/auth/refresh bodies) — apps/api/src/common/logging/
+Request correlation: RequestIdMiddleware generates/reuses X-Request-ID, echoed on response, read by the logging interceptor and exception filter
+Exception handling: GlobalExceptionFilter logs full detail server-side, returns only safe messages to clients (no stack traces)
+Metrics (NestJS): prom-client-based MetricsService/MetricsController (GET /metrics), global module. HTTP metrics via HttpMetricsInterceptor; workflow/approval/notification/websocket/redis metrics wired into WorkflowExecutorService, ApprovalsService, NotificationsService, RealtimeGateway, RealtimePublisherService, RealtimeSubscriberService. No workflows_cancelled_total — confirmed by inspection that WORKFLOW_CANCELLED is never actually emitted (documented gap, not invented).
+Health/readiness: HealthController+HealthModule (/health pure liveness, /ready checks Postgres via Prisma + Redis via dedicated ioredis ping, 503 on failure). The worker process now runs a full HTTP app on WORKER_METRICS_PORT (9464) since workflow/approval-creation metrics only fire there.
+FastAPI AI service: /health, /ready (stdlib TCP-reachability check, no new DB/Redis dependency), /metrics (prometheus_client), structured JSON logging, request-ID middleware — apps/ai/app/{logging_config,metrics,readiness,request_logging}.py
+Prometheus: infrastructure/monitoring/prometheus/prometheus.yml scraping api:4000, worker:9464, ai:8000
+Grafana: provisioned datasource + dashboard provider, flowmind-overview.json (10 panels: HTTP rate/errors/latency, AI request rate/errors, workflow rate/duration/retries, approval activity, notification activity, WebSocket connections, Redis errors)
+Docker Compose: added prometheus, grafana services (healthchecks, service-name networking), worker now exposes 9464
+Docs: docs/observability.md (full architecture + troubleshooting guide), README monitoring section
+Tests: new unit tests for redaction, request-ID middleware, metrics registry, health/ready (mocked DB/Redis failure → 503); new e2e spec (observability.e2e-spec.ts) plus fixes to 3 pre-existing e2e specs whose inline worker TestingModule needed MetricsModule added
+Test results: 216/216 unit tests pass (incl. new ones), 82/82 e2e tests pass across all 9 suites (0 regressions), 6/6 AI pytest tests pass, pnpm typecheck/pnpm lint clean.
+
+Env changes: WORKER_METRICS_PORT, PROMETHEUS_PORT, GRAFANA_PORT, GRAFANA_ADMIN_USER/GRAFANA_ADMIN_PASSWORD (placeholders only, real values in gitignored .env).
+
+Deferred: Prometheus targets-up and Grafana datasource/dashboard-provisioned checks against the actual running containers — blocked by this sandbox's Docker Hub connectivity, not a code issue. Config was written directly from the real docker-compose.yml service names/ports and follows the same schema used successfully elsewhere; recommend a quick docker compose up -d prometheus grafana + targets/datasource check in an environment with reliable registry access before considering this fully closed.
+
+Bash Check git status for Phase 13 files
+IN
+git status --short | grep -E "observability|monitoring|prometheus|grafana|logging|metrics|health"
+
+OUT
+ M apps/api/src/health/health.controller.spec.ts
+ M apps/api/src/health/health.controller.ts
+?? apps/ai/app/logging_config.py
+?? apps/ai/app/metrics.py
+?? apps/ai/app/request_logging.py
+?? apps/ai/tests/test_observability.py
+?? apps/api/src/common/logging/
+?? apps/api/src/health/health.module.ts
+?? apps/api/src/health/redis-health.token.ts
+?? apps/api/src/metrics/
+?? apps/api/test/observability.e2e-spec.ts
+?? docs/observability.md
+Phase 13 (Observability & Monitoring) is complete, with one caveat flagged by the agent.
+
+Summary:
+
+Logging: AppLogger (structured JSON) + redaction of auth/cookie/password/token fields and full /auth/login+/auth/refresh bodies. RequestIdMiddleware generates/echoes X-Request-ID; GlobalExceptionFilter logs full detail server-side, returns only safe messages to clients.
+Metrics: prom-client-based GET /metrics on the API and worker (workflow metrics only fire in the worker), covering HTTP, workflow, approval, notification, WebSocket, and Redis pub/sub — all low-cardinality labels (route patterns, no ids). workflows_cancelled_total was deliberately omitted since that event is never actually emitted (an honest gap, not invented).
+Health/readiness: /health (liveness only) and /ready (Postgres + Redis reachability, 503 on failure) on both API and worker.
+FastAPI: /health, /ready, /metrics + structured logging + request-ID middleware.
+Prometheus/Grafana: scrape config for api:4000/worker:9464/ai:8000; provisioned datasource + a 10-panel dashboard (HTTP, AI, workflow, approval, notification, WebSocket, Redis).
+Docker Compose: prometheus/grafana services added with healthchecks and service-name networking.
+Docs: docs/observability.md + README monitoring section.
+Tests: 216/216 unit, 82/82 e2e (0 regressions), 6/6 AI pytest, typecheck/lint clean.
+Verified live (direct process run since container image pulls failed in this sandbox): /health, /ready, /metrics all correct with real traffic counts; grepped logs and metrics after a failed login for secrets — zero matches.
+Caveat: full-stack Docker verification (Prometheus scrape targets up, Grafana datasource/dashboard actually provisioned) couldn't be completed — Docker Hub pulls for prometheus/grafana/node:20-alpine timed out repeatedly in this sandbox (network issue, not a code issue). Config was written directly from the real compose service names/ports. Recommend running docker compose up -d prometheus grafana once in an environment with reliable registry access to confirm targets/dashboard before considering this fully closed.
+
+Nothing committed/pushed. Per Phase 13 instructions, stopping here — not starting Phase 14.
+
+
+

@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # NestJS HTTP API — see docker-compose.yml `api` service (port 4000).
+  - job_name: flowmind-api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:4000"]
+
+  # Standalone BullMQ worker process (document processing + workflow
+  # execution). Workflow/approval-creation lifecycle metrics are only ever
+  # recorded here, not in the `api` process — see apps/api/src/worker.ts.
+  - job_name: flowmind-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["worker:9464"]
+
+  # FastAPI AI service — see docker-compose.yml `ai` service (port 8000).
+  - job_name: flowmind-ai
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["ai:8000"]

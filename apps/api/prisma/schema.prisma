@@ -29,6 +29,21 @@ enum WorkflowRunStatus {
   CANCELLED
 }
 
+enum WorkflowStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+}
+
+enum StepRunStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+  SKIPPED
+  WAITING
+}
+
 enum TaskStatus {
   PENDING
   IN_PROGRESS
@@ -42,11 +57,36 @@ enum ApprovalStatus {
   REJECTED
 }
 
+// Distinct from the legacy ApprovalStatus (Phase 0 stub Approval model,
+// left untouched — see docs/approvals.md) since ApprovalRequest needs
+// EXPIRED/CANCELLED terminal states that model never had.
+enum ApprovalRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  CANCELLED
+}
+
 enum AIMessageRole {
   SYSTEM
   USER
   ASSISTANT
   TOOL
+}
+
+// Phase 12: only the event types the approval/workflow lifecycle actually emits.
+enum NotificationType {
+  APPROVAL_REQUIRED
+  APPROVAL_APPROVED
+  APPROVAL_REJECTED
+  APPROVAL_EXPIRED
+  APPROVAL_CANCELLED
+  WORKFLOW_STARTED
+  WORKFLOW_WAITING
+  WORKFLOW_COMPLETED
+  WORKFLOW_FAILED
+  WORKFLOW_CANCELLED
 }
 
 // ---------------------------------------------------------------------------
@@ -61,13 +101,18 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  memberships    Membership[]
-  conversations  AIConversation[]
-  tasks          Task[]
-  approvals      Approval[]
-  auditLogs      AuditLog[]
-  refreshTokens  RefreshToken[]
-  documents      Document[]
+  memberships        Membership[]
+  conversations      AIConversation[]
+  tasks              Task[]
+  approvals          Approval[]
+  auditLogs          AuditLog[]
+  refreshTokens      RefreshToken[]
+  documents          Document[]
+  workflows          Workflow[]
+  workflowExecutions WorkflowExecution[]
+  assignedApprovalRequests ApprovalRequest[] @relation("ApprovalRequestAssignedTo")
+  resolvedApprovalRequests ApprovalRequest[] @relation("ApprovalRequestResolvedBy")
+  notifications            Notification[]
 }
 
 model RefreshToken {
@@ -93,13 +138,16 @@ model Organization {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  memberships   Membership[]
-  documents     Document[]
-  workflows     Workflow[]
-  tasks         Task[]
-  approvals     Approval[]
-  conversations AIConversation[]
-  auditLogs     AuditLog[]
+  memberships        Membership[]
+  documents          Document[]
+  workflows          Workflow[]
+  workflowExecutions WorkflowExecution[]
+  tasks              Task[]
+  approvals          Approval[]
+  approvalRequests   ApprovalRequest[]
+  conversations      AIConversation[]
+  auditLogs          AuditLog[]
+  notifications      Notification[]
 }
 
 model Role {
@@ -198,63 +246,89 @@ model DocumentChunk {
 // ---------------------------------------------------------------------------
 
 model Workflow {
-  id             String   @id @default(uuid())
+  id             String         @id @default(uuid())
   organizationId String
+  createdById    String
   name           String
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  description    String?
+  status         WorkflowStatus @default(DRAFT)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
 
-  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  nodes        WorkflowNode[]
-  runs         WorkflowRun[]
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy    User                 @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  definitions  WorkflowDefinition[]
+  executions   WorkflowExecution[]
 
   @@index([organizationId])
 }
 
-model WorkflowNode {
+// A workflow's step graph is versioned: each edit creates a new immutable
+// definition row, and a running/completed WorkflowExecution always stays
+// pinned to the version it started with (Workflow.status / editing later
+// versions never changes the meaning of a past execution).
+model WorkflowDefinition {
   id         String   @id @default(uuid())
   workflowId String
-  name       String
-  type       String
-  config     Json?
+  version    Int
+  // Validated step graph: [{ id, type: TOOL|AI|CONDITION, ...type-specific config }].
+  // Validated at create/update time (shape + reference + cycle checks) —
+  // never executed as code.
+  steps      Json
   createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
 
-  workflow Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
-
-  @@index([workflowId])
-}
-
-model WorkflowRun {
-  id         String            @id @default(uuid())
-  workflowId String
-  status     WorkflowRunStatus @default(PENDING)
-  startedAt  DateTime?
-  finishedAt DateTime?
-  createdAt  DateTime          @default(now())
-  updatedAt  DateTime          @updatedAt
-
-  workflow   Workflow             @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  workflow   Workflow            @relation(fields: [workflowId], references: [id], onDelete: Cascade)
   executions WorkflowExecution[]
 
+  @@unique([workflowId, version])
+}
+
+model WorkflowExecution {
+  id                   String            @id @default(uuid())
+  organizationId       String
+  workflowId           String
+  workflowDefinitionId String
+  status               WorkflowRunStatus @default(PENDING)
+  triggeredById        String
+  error                String?
+  startedAt            DateTime?
+  finishedAt           DateTime?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  workflow     Workflow           @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  definition   WorkflowDefinition @relation(fields: [workflowDefinitionId], references: [id], onDelete: Restrict)
+  triggeredBy  User               @relation(fields: [triggeredById], references: [id], onDelete: Restrict)
+  stepRuns     WorkflowStepRun[]
+  approvalRequests ApprovalRequest[]
+
+  @@index([organizationId])
   @@index([workflowId])
   @@index([status])
 }
 
-model WorkflowExecution {
-  id            String   @id @default(uuid())
-  workflowRunId String
-  nodeId        String
-  output        Json?
-  error         String?
-  startedAt     DateTime?
-  finishedAt    DateTime?
-  createdAt     DateTime @default(now())
+// Per-step execution history for a WorkflowExecution. One row per step id;
+// idempotency on retry is enforced by checking an existing row's status
+// before re-running that step (see docs/workflows.md).
+model WorkflowStepRun {
+  id                  String        @id @default(uuid())
+  workflowExecutionId String
+  stepId              String
+  status              StepRunStatus @default(PENDING)
+  attempt             Int           @default(0)
+  input               Json?
+  output              Json?
+  error               String?
+  startedAt           DateTime?
+  finishedAt          DateTime?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
 
-  workflowRun WorkflowRun @relation(fields: [workflowRunId], references: [id], onDelete: Cascade)
+  workflowExecution WorkflowExecution @relation(fields: [workflowExecutionId], references: [id], onDelete: Cascade)
+  approvalRequest   ApprovalRequest?
 
-  @@index([workflowRunId])
-  @@index([nodeId])
+  @@unique([workflowExecutionId, stepId])
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +353,8 @@ model Task {
   @@index([status])
 }
 
+// Phase 0 stub, never wired to any application code (grep-verified) — left
+// in place rather than repurposed; see docs/approvals.md for the decision.
 model Approval {
   id             String         @id @default(uuid())
   organizationId String
@@ -293,6 +369,40 @@ model Approval {
   @@index([organizationId])
   @@index([requestedById])
   @@index([status])
+}
+
+// Phase 11: a HITL approval gate on a WorkflowExecution's APPROVAL step.
+// One row per (workflowExecutionId, workflowStepRunId) pair — the step run's
+// unique constraint doubles as the idempotency guard against duplicate
+// creation from a redelivered BullMQ job (see workflow-executor.service.ts).
+model ApprovalRequest {
+  id                  String                @id @default(uuid())
+  organizationId      String
+  workflowExecutionId String
+  workflowStepRunId   String                @unique
+  status              ApprovalRequestStatus @default(PENDING)
+  title               String
+  description         String?
+  assignedToUserId    String?
+  assignedToRole      String?
+  createdAt           DateTime              @default(now())
+  expiresAt           DateTime?
+  resolvedAt          DateTime?
+  resolvedByUserId    String?
+  resolutionComment   String?
+
+  organization      Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  workflowExecution WorkflowExecution @relation(fields: [workflowExecutionId], references: [id], onDelete: Cascade)
+  workflowStepRun   WorkflowStepRun   @relation(fields: [workflowStepRunId], references: [id], onDelete: Cascade)
+  assignedToUser    User?             @relation("ApprovalRequestAssignedTo", fields: [assignedToUserId], references: [id], onDelete: SetNull)
+  resolvedByUser    User?             @relation("ApprovalRequestResolvedBy", fields: [resolvedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId])
+  @@index([status])
+  @@index([assignedToUserId])
+  @@index([workflowExecutionId])
+  @@index([createdAt])
+  @@index([expiresAt])
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +430,13 @@ model AIMessage {
   conversationId String
   role           AIMessageRole
   content        String
+  // Chunk-level citations for an ASSISTANT message (Phase 8 RAG); null for
+  // USER messages and for ASSISTANT messages answered with no retrieved context.
+  sources        Json?
+  // Lightweight, structured record of tools the agent used for this ASSISTANT
+  // message (Phase 9): [{name, success, timestamp}]. Never chain-of-thought,
+  // never raw tool arguments/results.
+  toolCalls      Json?
   createdAt      DateTime      @default(now())
 
   conversation AIConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
@@ -345,4 +462,31 @@ model AuditLog {
   @@index([organizationId])
   @@index([userId])
   @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Notifications (Phase 12)
+// ---------------------------------------------------------------------------
+
+// One row per (user, event). Created from the existing approval/workflow
+// lifecycle transitions only (see notifications.service.ts callers) — never
+// written directly from controllers. `data` is a small structured payload
+// (ids/status/timestamp only, never full definitions/prompts/secrets).
+model Notification {
+  id             String           @id @default(uuid())
+  organizationId String
+  userId         String
+  type           NotificationType
+  title          String
+  message        String
+  data           Json?
+  readAt         DateTime?
+  createdAt      DateTime         @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, userId])
+  @@index([organizationId, userId, readAt])
+  @@index([organizationId, userId, createdAt])
 }
